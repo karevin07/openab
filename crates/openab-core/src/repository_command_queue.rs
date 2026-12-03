@@ -6,7 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -53,6 +53,8 @@ pub struct RepositoryCommandJob {
     pub command_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub book_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
     pub state: RepositoryCommandState,
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,6 +191,25 @@ impl RepositoryCommandQueue {
         command_id: &str,
         book_slug: Option<String>,
     ) -> anyhow::Result<(RepositoryCommandJob, usize)> {
+        self.enqueue_with_inputs(
+            workspace_alias,
+            project_channel_id,
+            requested_by,
+            command_id,
+            book_slug,
+            BTreeMap::new(),
+        )
+    }
+
+    pub fn enqueue_with_inputs(
+        &self,
+        workspace_alias: &str,
+        project_channel_id: u64,
+        requested_by: u64,
+        command_id: &str,
+        book_slug: Option<String>,
+        inputs: BTreeMap<String, String>,
+    ) -> anyhow::Result<(RepositoryCommandJob, usize)> {
         let mut inner = self.lock();
         let previous_next_id = inner.next_id;
         let job = RepositoryCommandJob {
@@ -198,6 +219,7 @@ impl RepositoryCommandQueue {
             requested_by,
             command_id: command_id.to_string(),
             book_slug,
+            inputs,
             state: RepositoryCommandState::Pending,
             created_at: Utc::now(),
             started_at: None,
@@ -582,5 +604,49 @@ mod tests {
         queue.register_cancellation(running.id, sender).await;
         queue.cancel(running.id).await.unwrap();
         receiver.await.unwrap();
+    }
+
+    #[test]
+    fn inputs_round_trip_and_stay_compatible_with_legacy_json_and_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join("commands.json");
+        let legacy_json = serde_json::json!({
+            "next_id": 2,
+            "jobs": [{
+                "id": 1,
+                "workspace_alias": "novel-vault",
+                "project_channel_id": 10,
+                "requested_by": 20,
+                "command_id": "sync_audiobooks",
+                "state": "completed",
+                "created_at": "2026-11-23T00:00:00Z"
+            }]
+        });
+        std::fs::write(&json_path, serde_json::to_string(&legacy_json).unwrap()).unwrap();
+
+        let db = ControlDb::open(dir.path().join("control.db")).unwrap();
+        let queue = RepositoryCommandQueue::load_from_control_db(db.clone(), json_path.clone()).unwrap();
+        let legacy_job = queue.job(1).unwrap();
+        assert!(legacy_job.inputs.is_empty());
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("chapters".into(), "119-123".into());
+        inputs.insert("longform".into(), "1".into());
+        let (created, _) = queue
+            .enqueue_with_inputs(
+                "novel-vault",
+                10,
+                20,
+                "build_story_audiobook",
+                Some("mahouka-highschool".into()),
+                inputs.clone(),
+            )
+            .unwrap();
+        assert_eq!(created.inputs, inputs);
+
+        let reloaded = RepositoryCommandQueue::load_from_control_db(db, json_path).unwrap();
+        let loaded_job = reloaded.job(created.id).unwrap();
+        assert_eq!(loaded_job.book_slug.as_deref(), Some("mahouka-highschool"));
+        assert_eq!(loaded_job.inputs, inputs);
     }
 }

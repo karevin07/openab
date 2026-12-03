@@ -2057,6 +2057,7 @@ async fn main() -> anyhow::Result<()> {
             project_actions: discord_cfg.project_actions,
             project_commands: discord_cfg.project_commands,
             repository_command_queue,
+            pending_command_drafts: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             cron_jobs: cfg.cron.jobs.clone(),
             cron_toggles: cron_toggles.clone(),
             cron_run_now: has_cron_work.then_some(cron_run_now_tx),

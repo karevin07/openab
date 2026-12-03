@@ -774,6 +774,33 @@ pub struct DiscordProjectCommandConfig {
     /// replaced with the selected directory name after validation.
     #[serde(default)]
     pub book_select: bool,
+    /// Optional Discord modal parameters validated before substitution into `args`.
+    #[serde(default)]
+    pub inputs: Vec<DiscordProjectCommandInputConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordProjectCommandInputKind {
+    NumericRange,
+    PositiveInt,
+    BooleanFlag,
+    SafeText,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DiscordProjectCommandInputConfig {
+    pub id: String,
+    pub label: String,
+    pub kind: DiscordProjectCommandInputKind,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub max_len: Option<usize>,
 }
 
 /// Literal arg token replaced by a validated `books/{slug}` directory name.
@@ -1036,6 +1063,118 @@ fn validate_discord_project_commands(
                 command.id,
                 PROJECT_COMMAND_BOOK_PLACEHOLDER
             );
+        }
+        anyhow::ensure!(
+            command.inputs.len() <= 5,
+            "discord.project_commands inputs for '{}:{}' must contain at most 5 fields (Discord modal limit)",
+            command.workspace_alias,
+            command.id
+        );
+        let mut seen_input_ids = std::collections::HashSet::new();
+        if !command.inputs.is_empty() {
+            anyhow::ensure!(
+                command.runner == DiscordProjectCommandRunner::Local,
+                "discord.project_commands inputs for '{}:{}' are only supported for local runners",
+                command.workspace_alias,
+                command.id
+            );
+            anyhow::ensure!(
+                command.requires_confirmation,
+                "discord.project_commands inputs for '{}:{}' must require confirmation",
+                command.workspace_alias,
+                command.id
+            );
+            for input in &command.inputs {
+                anyhow::ensure!(
+                    !input.id.is_empty()
+                        && input.id.len() <= 32
+                        && input.id != "book"
+                        && input.id.bytes().all(|byte| {
+                            byte.is_ascii_lowercase()
+                                || byte.is_ascii_digit()
+                                || matches!(byte, b'_' | b'-')
+                        }),
+                    "discord.project_commands input id '{}' for '{}:{}' must be 1 to 32 chars of [a-z0-9_-] and cannot be 'book'",
+                    input.id,
+                    command.workspace_alias,
+                    command.id
+                );
+                anyhow::ensure!(
+                    seen_input_ids.insert(input.id.as_str()),
+                    "duplicate discord.project_commands input id '{}' for '{}:{}'",
+                    input.id,
+                    command.workspace_alias,
+                    command.id
+                );
+                let input_label_len = input.label.trim().chars().count();
+                anyhow::ensure!(
+                    (1..=45).contains(&input_label_len)
+                        && !input.label.chars().any(char::is_control),
+                    "discord.project_commands input label for '{}:{}:{}' must be 1 to 45 characters without control characters",
+                    command.workspace_alias,
+                    command.id,
+                    input.id
+                );
+                if let Some(placeholder) = input.placeholder.as_deref() {
+                    anyhow::ensure!(
+                        placeholder.chars().count() <= 100
+                            && !placeholder.chars().any(char::is_control),
+                        "discord.project_commands input placeholder for '{}:{}:{}' must be at most 100 characters without control characters",
+                        command.workspace_alias,
+                        command.id,
+                        input.id
+                    );
+                }
+                if let Some(default) = input.default.as_deref() {
+                    anyhow::ensure!(
+                        default.chars().count() <= 200
+                            && !default.chars().any(char::is_control),
+                        "discord.project_commands input default for '{}:{}:{}' must be at most 200 characters without control characters",
+                        command.workspace_alias,
+                        command.id,
+                        input.id
+                    );
+                }
+                if let Some(max_len) = input.max_len {
+                    anyhow::ensure!(
+                        (1..=200).contains(&max_len),
+                        "discord.project_commands input max_len for '{}:{}:{}' must be between 1 and 200",
+                        command.workspace_alias,
+                        command.id,
+                        input.id
+                    );
+                }
+                let token = format!("{{{{{}}}}}", input.id);
+                anyhow::ensure!(
+                    command.args.iter().any(|arg| arg.contains(&token)),
+                    "discord.project_commands input '{}' for '{}:{}' must appear as `{}` in args",
+                    input.id,
+                    command.workspace_alias,
+                    command.id,
+                    token
+                );
+            }
+        }
+        for arg in &command.args {
+            let mut rest = arg.as_str();
+            while let Some(open_idx) = rest.find("{{") {
+                let after_open = &rest[open_idx + 2..];
+                let Some(close_idx) = after_open.find("}}") else {
+                    anyhow::bail!(
+                        "discord.project_commands args for '{}:{}' contain an unclosed placeholder in `{arg}`",
+                        command.workspace_alias,
+                        command.id
+                    );
+                };
+                let name = &after_open[..close_idx];
+                anyhow::ensure!(
+                    name == "book" || seen_input_ids.contains(name),
+                    "discord.project_commands args for '{}:{}' reference undeclared placeholder `{{{{{name}}}}}`",
+                    command.workspace_alias,
+                    command.id
+                );
+                rest = &after_open[close_idx + 2..];
+            }
         }
         if command.runner == DiscordProjectCommandRunner::GitPushBroker {
             anyhow::ensure!(
@@ -3737,6 +3876,182 @@ args = ["status"]
                 "unexpected validation error: {message}"
             );
         }
+    }
+
+    #[test]
+    fn discord_project_commands_accept_valid_inputs() {
+        let cfg = parse_config_str(
+            r#"
+[discord]
+bot_token = "token"
+
+[[discord.project_commands]]
+workspace_alias = "novel-vault"
+id = "build_story_audiobook"
+label = "Build story audiobook"
+program = "make"
+args = ["audiobook", "BOOK={{book}}", "CHAPTERS={{chapters}}", "VOLUME={{volume}}", "LONGFORM={{longform}}"]
+requires_confirmation = true
+book_select = true
+
+[[discord.project_commands.inputs]]
+id = "chapters"
+label = "章節範圍"
+kind = "numeric_range"
+required = false
+placeholder = "119-123"
+
+[[discord.project_commands.inputs]]
+id = "volume"
+label = "指定卷數"
+kind = "positive_int"
+required = false
+
+[[discord.project_commands.inputs]]
+id = "longform"
+label = "長篇分段"
+kind = "boolean_flag"
+required = false
+default = "0"
+"#,
+            "test",
+        )
+        .expect("valid inputs should parse");
+        let cmd = &cfg.discord.unwrap().project_commands[0];
+        assert_eq!(cmd.inputs.len(), 3);
+        assert_eq!(cmd.inputs[0].kind, DiscordProjectCommandInputKind::NumericRange);
+        assert_eq!(cmd.inputs[1].kind, DiscordProjectCommandInputKind::PositiveInt);
+        assert_eq!(cmd.inputs[2].kind, DiscordProjectCommandInputKind::BooleanFlag);
+    }
+
+    #[test]
+    fn discord_project_commands_reject_invalid_inputs_and_placeholders() {
+        // Too many inputs (> 5)
+        let err = parse_config_str(
+            r#"
+[discord]
+bot_token = "token"
+[[discord.project_commands]]
+workspace_alias = "novel-vault"
+id = "too_many"
+label = "Too many"
+program = "echo"
+args = ["{{a}}", "{{b}}", "{{c}}", "{{d}}", "{{e}}", "{{f}}"]
+requires_confirmation = true
+[[discord.project_commands.inputs]]
+id = "a"
+label = "A"
+kind = "safe_text"
+[[discord.project_commands.inputs]]
+id = "b"
+label = "B"
+kind = "safe_text"
+[[discord.project_commands.inputs]]
+id = "c"
+label = "C"
+kind = "safe_text"
+[[discord.project_commands.inputs]]
+id = "d"
+label = "D"
+kind = "safe_text"
+[[discord.project_commands.inputs]]
+id = "e"
+label = "E"
+kind = "safe_text"
+[[discord.project_commands.inputs]]
+id = "f"
+label = "F"
+kind = "safe_text"
+"#,
+            "test",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("at most 5 fields"));
+
+        // Reserved id "book"
+        let err = parse_config_str(
+            r#"
+[discord]
+bot_token = "token"
+[[discord.project_commands]]
+workspace_alias = "novel-vault"
+id = "reserved"
+label = "Reserved"
+program = "echo"
+args = ["{{book}}"]
+requires_confirmation = true
+book_select = true
+[[discord.project_commands.inputs]]
+id = "book"
+label = "Book"
+kind = "safe_text"
+"#,
+            "test",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot be 'book'"));
+
+        // Requires confirmation when inputs present
+        let err = parse_config_str(
+            r#"
+[discord]
+bot_token = "token"
+[[discord.project_commands]]
+workspace_alias = "novel-vault"
+id = "no_confirm"
+label = "No confirm"
+program = "echo"
+args = ["{{note}}"]
+requires_confirmation = false
+[[discord.project_commands.inputs]]
+id = "note"
+label = "Note"
+kind = "safe_text"
+"#,
+            "test",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must require confirmation"));
+
+        // Undeclared placeholder in args
+        let err = parse_config_str(
+            r#"
+[discord]
+bot_token = "token"
+[[discord.project_commands]]
+workspace_alias = "novel-vault"
+id = "undeclared"
+label = "Undeclared"
+program = "echo"
+args = ["{{unknown}}"]
+requires_confirmation = true
+"#,
+            "test",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("undeclared placeholder"));
+
+        // Declared input missing from args
+        let err = parse_config_str(
+            r#"
+[discord]
+bot_token = "token"
+[[discord.project_commands]]
+workspace_alias = "novel-vault"
+id = "unused_input"
+label = "Unused"
+program = "echo"
+args = ["ok"]
+requires_confirmation = true
+[[discord.project_commands.inputs]]
+id = "note"
+label = "Note"
+kind = "safe_text"
+"#,
+            "test",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must appear as `{{note}}` in args"));
     }
 
     #[test]

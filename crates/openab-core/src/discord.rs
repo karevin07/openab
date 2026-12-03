@@ -39,8 +39,10 @@ use crate::media;
 #[cfg(test)]
 use crate::project_command::ProjectCommandOutput;
 use crate::project_command::{
-    list_workspace_books, project_command_argv_display, run_project_command,
-    validate_workspace_book, WorkspaceBook, BOOK_SELECT_MAX_OPTIONS,
+    list_workspace_books, project_command_argv_display, project_command_argv_display_with_inputs,
+    resolve_project_command_args_with_inputs, run_project_command_with_inputs,
+    validate_project_command_input, validate_workspace_book, WorkspaceBook,
+    BOOK_SELECT_MAX_OPTIONS,
 };
 use crate::project_registry::{ProjectAccessTarget, ProjectBinding, ProjectRegistry};
 use crate::remind::{self, ReminderStore};
@@ -73,7 +75,7 @@ use serenity::model::gateway::Ready;
 use serenity::model::id::{ChannelId, MessageId, UserId};
 use serenity::model::permissions::Permissions;
 use serenity::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
@@ -3577,6 +3579,40 @@ fn project_command_display(command: &DiscordProjectCommandConfig) -> String {
     )
 }
 
+const PROJECT_COMMAND_INPUTS_MODAL_PREFIX: &str = "oab_cmd_in:";
+const PROJECT_COMMAND_RUN_DRAFT_PREFIX: &str = "oab_project_command:rundraft:";
+const PROJECT_COMMAND_OPEN_INPUTS_PREFIX: &str = "oab_project_command:openmodal:";
+const PROJECT_COMMAND_DRAFT_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone)]
+pub struct PendingProjectCommandDraft {
+    pub user_id: u64,
+    pub channel_id: u64,
+    pub workspace_alias: String,
+    pub command_id: String,
+    pub book_slug: Option<String>,
+    pub inputs: BTreeMap<String, String>,
+    pub created_at: tokio::time::Instant,
+}
+
+fn validate_project_command_draft_access(
+    draft: &PendingProjectCommandDraft,
+    user_id: u64,
+    channel_id: u64,
+    workspace_alias: &str,
+) -> Result<(), &'static str> {
+    if draft.created_at.elapsed() > PROJECT_COMMAND_DRAFT_TTL {
+        return Err("⚠️ 這個指令草稿已過期，請重新從 Repository commands 發起。");
+    }
+    if draft.user_id != user_id {
+        return Err("⚠️ 只有發起指令的使用者可以操作這個草稿。");
+    }
+    if draft.channel_id != channel_id || draft.workspace_alias != workspace_alias {
+        return Err("⚠️ 這個指令草稿只能在原本的 Project channel 使用。");
+    }
+    Ok(())
+}
+
 fn project_command_display_with_book(
     command: &DiscordProjectCommandConfig,
     book_slug: Option<&str>,
@@ -3586,6 +3622,94 @@ fn project_command_display_with_book(
             .unwrap_or_else(|_| project_command_display(command)),
         400,
     )
+}
+
+fn project_command_display_with_inputs(
+    command: &DiscordProjectCommandConfig,
+    book_slug: Option<&str>,
+    inputs: &BTreeMap<String, String>,
+) -> String {
+    truncate_for_discord(
+        &project_command_argv_display_with_inputs(command, book_slug, inputs)
+            .unwrap_or_else(|_| project_command_display(command)),
+        400,
+    )
+}
+
+fn project_command_inputs_modal(
+    command: &DiscordProjectCommandConfig,
+    draft_token: &str,
+    book_slug: Option<&str>,
+) -> Option<CreateModal> {
+    if command.inputs.is_empty() || command.inputs.len() > 5 {
+        return None;
+    }
+    let title = match book_slug {
+        Some(slug) => truncate_for_discord(&format!("{} · {}", command.label.trim(), slug), 45),
+        None => truncate_for_discord(command.label.trim(), 45),
+    };
+    let rows = command
+        .inputs
+        .iter()
+        .map(|spec| {
+            let max_len = spec.max_len.unwrap_or(100).min(200) as u16;
+            let mut field = CreateInputText::new(
+                InputTextStyle::Short,
+                truncate_for_discord(spec.label.trim(), 45),
+                &spec.id,
+            )
+            .max_length(max_len)
+            .required(spec.required);
+            if spec.required {
+                field = field.min_length(1);
+            }
+            if let Some(placeholder) = spec.placeholder.as_deref().filter(|s| !s.trim().is_empty()) {
+                field = field.placeholder(truncate_for_discord(placeholder.trim(), 100));
+            }
+            if let Some(default) = spec.default.as_deref().filter(|s| !s.trim().is_empty()) {
+                field = field.value(truncate_for_discord(default.trim(), max_len as usize));
+            }
+            CreateActionRow::InputText(field)
+        })
+        .collect::<Vec<_>>();
+    Some(CreateModal::new(format!("{PROJECT_COMMAND_INPUTS_MODAL_PREFIX}{draft_token}"), title).components(rows))
+}
+
+fn project_command_book_search_exact_inputs_message(
+    binding: &ProjectBinding,
+    command: &DiscordProjectCommandConfig,
+    book: &WorkspaceBook,
+    draft_token: &str,
+) -> CreateInteractionResponseMessage {
+    let book_display = if book.title.is_empty() {
+        inline_code(&book.slug)
+    } else {
+        format!("**{}** ({})", suppress_mentions(&book.title), inline_code(&book.slug))
+    };
+    CreateInteractionResponseMessage::new()
+        .embed(
+            CreateEmbed::new()
+                .title(format!("📝 Enter parameters · {}", command.label))
+                .description(format!(
+                    "已選擇書籍 {book_display}。請點擊下方按鈕開啟參數表單。"
+                ))
+                .colour(0x9B59B6)
+                .field(
+                    "Repository",
+                    inline_code(&format!("@{}", binding.workspace_alias)),
+                    true,
+                )
+                .field("Book", inline_code(&book.slug), true),
+        )
+        .components(vec![CreateActionRow::Buttons(vec![
+            CreateButton::new(format!("{PROJECT_COMMAND_OPEN_INPUTS_PREFIX}{draft_token}"))
+                .label("📝 填寫參數")
+                .style(ButtonStyle::Primary),
+            CreateButton::new("oab_project_command:cancel")
+                .label("Cancel")
+                .style(ButtonStyle::Secondary),
+        ])])
+        .ephemeral(true)
 }
 
 fn project_command_book_picker_message(
@@ -3908,6 +4032,21 @@ fn repository_command_queue_message(
             .as_deref()
             .map(|slug| format!(" · book `{slug}`"))
             .unwrap_or_default();
+        let params = if job.inputs.is_empty() {
+            String::new()
+        } else {
+            let items = job
+                .inputs
+                .iter()
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(key, value)| format!("{key}={}", suppress_mentions(value)))
+                .collect::<Vec<_>>();
+            if items.is_empty() {
+                String::new()
+            } else {
+                format!("\nParams: {}", inline_code(&truncate_for_discord(&items.join(", "), 200)))
+            }
+        };
         let recovered = if job.recovered_from_active {
             "\nRecovered after restart; command will be revalidated before execution."
         } else {
@@ -3916,10 +4055,11 @@ fn repository_command_queue_message(
         embed = embed.field(
             format!("Selected · #{}", job.id),
             format!(
-                "{} · **{}**{}\nRequested by <@{}> · <t:{}:R>{}",
+                "{} · **{}**{}{}\nRequested by <@{}> · <t:{}:R>{}",
                 repository_command_state_label(job.state),
                 suppress_mentions(&repository_command_label(job, commands)),
                 book,
+                params,
                 job.requested_by,
                 job.created_at.timestamp(),
                 recovered,
@@ -4003,21 +4143,21 @@ fn repository_command_queue_message(
         .ephemeral(true)
 }
 
-fn project_command_confirmation_message(
+fn build_project_command_confirmation_message(
     binding: &ProjectBinding,
     command: &DiscordProjectCommandConfig,
     book_slug: Option<&str>,
+    inputs: &BTreeMap<String, String>,
+    run_custom_id: String,
 ) -> CreateInteractionResponseMessage {
     let execution = match command.runner {
         DiscordProjectCommandRunner::Local => "Local allowlisted executable",
         DiscordProjectCommandRunner::GitPushBroker => "Isolated Git credential broker",
     };
-    let run_custom_id = match book_slug {
-        Some(slug) => format!(
-            "{PROJECT_COMMAND_RUN_CUSTOM_ID_PREFIX}{}:{}",
-            command.id, slug
-        ),
-        None => format!("{PROJECT_COMMAND_RUN_CUSTOM_ID_PREFIX}{}", command.id),
+    let command_display = if inputs.is_empty() && command.inputs.is_empty() {
+        project_command_display_with_book(command, book_slug)
+    } else {
+        project_command_display_with_inputs(command, book_slug, inputs)
     };
     let mut embed = CreateEmbed::new()
         .title("⚠️ Queue repository command")
@@ -4030,11 +4170,7 @@ fn project_command_confirmation_message(
             inline_code(&format!("@{}", binding.workspace_alias)),
             true,
         )
-        .field(
-            "Command",
-            inline_code(&project_command_display_with_book(command, book_slug)),
-            false,
-        )
+        .field("Command", inline_code(&command_display), false)
         .field("Execution", execution, false)
         .field(
             "Cursor session",
@@ -4049,6 +4185,22 @@ fn project_command_confirmation_message(
     if let Some(slug) = book_slug {
         embed = embed.field("Book", inline_code(slug), true);
     }
+    if !command.inputs.is_empty() {
+        let summary = command
+            .inputs
+            .iter()
+            .map(|spec| {
+                let val = inputs.get(&spec.id).map(String::as_str).unwrap_or("");
+                if val.is_empty() {
+                    format!("`{}` = `(empty)`", spec.id)
+                } else {
+                    format!("`{}` = {}", spec.id, inline_code(&suppress_mentions(val)))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        embed = embed.field("Parameters", truncate_for_discord(&summary, 1000), false);
+    }
     CreateInteractionResponseMessage::new()
         .embed(embed)
         .components(vec![CreateActionRow::Buttons(vec![
@@ -4060,6 +4212,43 @@ fn project_command_confirmation_message(
                 .style(ButtonStyle::Secondary),
         ])])
         .ephemeral(true)
+}
+
+fn project_command_confirmation_message(
+    binding: &ProjectBinding,
+    command: &DiscordProjectCommandConfig,
+    book_slug: Option<&str>,
+) -> CreateInteractionResponseMessage {
+    let run_custom_id = match book_slug {
+        Some(slug) => format!(
+            "{PROJECT_COMMAND_RUN_CUSTOM_ID_PREFIX}{}:{}",
+            command.id, slug
+        ),
+        None => format!("{PROJECT_COMMAND_RUN_CUSTOM_ID_PREFIX}{}", command.id),
+    };
+    build_project_command_confirmation_message(
+        binding,
+        command,
+        book_slug,
+        &BTreeMap::new(),
+        run_custom_id,
+    )
+}
+
+fn project_command_draft_confirmation_message(
+    binding: &ProjectBinding,
+    command: &DiscordProjectCommandConfig,
+    book_slug: Option<&str>,
+    inputs: &BTreeMap<String, String>,
+    draft_token: &str,
+) -> CreateInteractionResponseMessage {
+    build_project_command_confirmation_message(
+        binding,
+        command,
+        book_slug,
+        inputs,
+        format!("{PROJECT_COMMAND_RUN_DRAFT_PREFIX}{draft_token}"),
+    )
 }
 
 #[cfg(test)]
@@ -5757,6 +5946,8 @@ pub struct Handler {
     pub project_commands: Vec<DiscordProjectCommandConfig>,
     /// Durable, typed FIFO queue for allowlisted repository commands.
     pub repository_command_queue: RepositoryCommandQueue,
+    /// Short-lived ephemeral draft store for repository command modal inputs.
+    pub pending_command_drafts: tokio::sync::Mutex<HashMap<String, PendingProjectCommandDraft>>,
     /// Baseline cron jobs from config.toml (Discord Schedules UI).
     pub cron_jobs: Vec<CronJobConfig>,
     /// Discord overlay for cron `enabled` (persisted outside config.toml).
@@ -7610,6 +7801,11 @@ impl EventHandler for Handler {
             {
                 self.handle_project_command_control(&ctx, &comp).await;
             }
+            Interaction::Component(comp)
+                if is_audiobook_activity_component(&comp.data.custom_id) =>
+            {
+                self.handle_audiobook_activity_launch(&ctx, &comp).await;
+            }
             Interaction::Component(comp) if comp.data.custom_id.starts_with("oab_cron:") => {
                 self.handle_cron_component(&ctx, &comp).await;
             }
@@ -7632,6 +7828,15 @@ impl EventHandler for Handler {
                     .starts_with("oab_project_command_search:") =>
             {
                 self.handle_project_command_book_search_modal(&ctx, &modal)
+                    .await;
+            }
+            Interaction::Modal(modal)
+                if modal
+                    .data
+                    .custom_id
+                    .starts_with(PROJECT_COMMAND_INPUTS_MODAL_PREFIX) =>
+            {
+                self.handle_project_command_inputs_modal(&ctx, &modal)
                     .await;
             }
             Interaction::Modal(modal)
@@ -7845,6 +8050,63 @@ impl Handler {
         );
         if let Err(error) = cmd.create_response(&ctx.http, response).await {
             tracing::error!(%error, "failed to respond to /help command");
+        }
+    }
+
+    async fn handle_audiobook_activity_launch(
+        &self,
+        ctx: &Context,
+        comp: &serenity::model::application::ComponentInteraction,
+    ) {
+        let token = extract_audiobook_activity_token(&comp.data.custom_id, &comp.data.kind);
+        if !token.is_empty() {
+            let updated_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let home_dir = std::env::var("HOME")
+                .ok()
+                .filter(|val| !val.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/home/agent"));
+            let openab_dir = home_dir.join(".openab");
+            let state_path = openab_dir.join("audiobook-player-active.json");
+            let payload = serde_json::json!({
+                "token": token,
+                "channel_id": comp.channel_id.to_string(),
+                "user_id": comp.user.id.to_string(),
+                "updated_at": updated_at,
+            });
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                let _ = std::fs::create_dir_all(&openab_dir);
+                if let Err(error) = std::fs::write(&state_path, bytes) {
+                    warn!(
+                        %error,
+                        path = %state_path.display(),
+                        "failed to persist audiobook activity launch token"
+                    );
+                }
+            }
+        }
+
+        let launch_payload = serde_json::json!({ "type": 12 });
+        if let Err(error) = ctx
+            .http
+            .create_interaction_response(comp.id, &comp.token, &launch_payload, Vec::new())
+            .await
+        {
+            warn!(
+                %error,
+                channel_id = %comp.channel_id,
+                user_id = %comp.user.id,
+                "failed to launch audiobook Discord Activity (type 12); sending fallback ephemeral message"
+            );
+            let fallback = CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .content("🎧 若您的 Discord 客戶端未自動彈出內嵌視窗，請點選卡片右側「🎧 瀏覽器鎖屏播放」按鈕，或使用輸入框旁的 🚀 啟動應用程式。")
+                    .ephemeral(true),
+            );
+            let _ = comp.create_response(&ctx.http, fallback).await;
         }
     }
 
@@ -12271,6 +12533,26 @@ impl Handler {
         }
     }
 
+    async fn insert_project_command_draft(&self, draft: PendingProjectCommandDraft) -> String {
+        let mut drafts = self.pending_command_drafts.lock().await;
+        drafts.retain(|_, entry| entry.created_at.elapsed() <= PROJECT_COMMAND_DRAFT_TTL);
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        drafts.insert(token.clone(), draft);
+        token
+    }
+
+    async fn get_project_command_draft(&self, token: &str) -> Option<PendingProjectCommandDraft> {
+        let mut drafts = self.pending_command_drafts.lock().await;
+        drafts.retain(|_, entry| entry.created_at.elapsed() <= PROJECT_COMMAND_DRAFT_TTL);
+        drafts.get(token).cloned()
+    }
+
+    async fn take_project_command_draft(&self, token: &str) -> Option<PendingProjectCommandDraft> {
+        let mut drafts = self.pending_command_drafts.lock().await;
+        drafts.retain(|_, entry| entry.created_at.elapsed() <= PROJECT_COMMAND_DRAFT_TTL);
+        drafts.remove(token)
+    }
+
     async fn execute_project_command_interaction(
         &self,
         ctx: &Context,
@@ -12279,17 +12561,38 @@ impl Handler {
         command: DiscordProjectCommandConfig,
         book_slug: Option<String>,
     ) {
+        self.execute_project_command_interaction_with_inputs(
+            ctx,
+            comp,
+            binding,
+            command,
+            book_slug,
+            BTreeMap::new(),
+        )
+        .await;
+    }
+
+    async fn execute_project_command_interaction_with_inputs(
+        &self,
+        ctx: &Context,
+        comp: &serenity::model::application::ComponentInteraction,
+        binding: ProjectBinding,
+        command: DiscordProjectCommandConfig,
+        book_slug: Option<String>,
+        inputs: BTreeMap<String, String>,
+    ) {
         if let Err(error) = comp.defer_ephemeral(&ctx.http).await {
             tracing::error!(%error, command_id = %command.id, "failed to defer repository command");
             return;
         }
 
-        let (job, position) = match self.repository_command_queue.enqueue(
+        let (job, position) = match self.repository_command_queue.enqueue_with_inputs(
             &binding.workspace_alias,
             binding.channel_id,
             comp.user.id.get(),
             &command.id,
             book_slug,
+            inputs,
         ) {
             Ok(value) => value,
             Err(error) => {
@@ -12385,7 +12688,7 @@ impl Handler {
                                 &router.workspace_root_path(),
                             )
                             .map_err(anyhow::Error::msg)?;
-                            run_project_command(&command, &workspace, job.book_slug.as_deref())
+                            run_project_command_with_inputs(&command, &workspace, job.book_slug.as_deref(), &job.inputs)
                                 .await
                         }
                     }
@@ -12512,6 +12815,15 @@ impl Handler {
             return;
         };
 
+        if !command.inputs.is_empty() {
+            let response = CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .content("⚠️ 此指令需要透過參數表單確認後才能執行。")
+                    .ephemeral(true),
+            );
+            let _ = comp.create_response(&ctx.http, response).await;
+            return;
+        }
         if command.book_select {
             let aliases = self.router.workspace_aliases_map();
             let workspace = match resolve_workspace(
@@ -12559,6 +12871,40 @@ impl Handler {
                     );
                     let _ = comp.create_response(&ctx.http, response).await;
                 }
+            }
+            return;
+        }
+
+        if !command.inputs.is_empty() {
+            let draft_token = self
+                .insert_project_command_draft(PendingProjectCommandDraft {
+                    user_id: comp.user.id.get(),
+                    channel_id: comp.channel_id.get(),
+                    workspace_alias: binding.workspace_alias.clone(),
+                    command_id: command.id.clone(),
+                    book_slug: None,
+                    inputs: BTreeMap::new(),
+                    created_at: tokio::time::Instant::now(),
+                })
+                .await;
+            let Some(modal) = project_command_inputs_modal(&command, &draft_token, None) else {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content("⚠️ 此指令的參數表單設定超出 Discord Modal 限制。")
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            };
+            if let Err(error) = comp
+                .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                .await
+            {
+                tracing::error!(%error, command_id = %command.id, "failed to open repository command inputs modal");
             }
             return;
         }
@@ -12800,12 +13146,305 @@ impl Handler {
                 let _ = comp.create_response(&ctx.http, response).await;
                 return;
             }
+            if !command.inputs.is_empty() {
+                let draft_token = self
+                    .insert_project_command_draft(PendingProjectCommandDraft {
+                        user_id: comp.user.id.get(),
+                        channel_id: comp.channel_id.get(),
+                        workspace_alias: binding.workspace_alias.clone(),
+                        command_id: command.id.clone(),
+                        book_slug: Some(book_slug.clone()),
+                        inputs: BTreeMap::new(),
+                        created_at: tokio::time::Instant::now(),
+                    })
+                    .await;
+                let Some(modal) =
+                    project_command_inputs_modal(&command, &draft_token, Some(&book_slug))
+                else {
+                    let _ = comp
+                        .create_response(
+                            &ctx.http,
+                            CreateInteractionResponse::Message(
+                                CreateInteractionResponseMessage::new()
+                                    .content("⚠️ 此指令的參數表單設定超出 Discord Modal 限制。")
+                                    .ephemeral(true),
+                            ),
+                        )
+                        .await;
+                    return;
+                };
+                if let Err(error) = comp
+                    .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                    .await
+                {
+                    tracing::error!(%error, command_id = %command.id, "failed to open inputs modal after book pick");
+                }
+                return;
+            }
             let response = CreateInteractionResponse::UpdateMessage(
                 project_command_confirmation_message(&binding, &command, Some(&book_slug)),
             );
             if let Err(error) = comp.create_response(&ctx.http, response).await {
                 tracing::error!(%error, command_id = %command.id, "failed to confirm book-scoped command");
             }
+            return;
+        }
+
+        if let Some(draft_token) = action.strip_prefix("openmodal:") {
+            let Some(draft) = self.get_project_command_draft(draft_token).await else {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content("⚠️ 這個參數草稿已過期或不存在，請重新發起。")
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            };
+            if let Err(message) = validate_project_command_draft_access(
+                &draft,
+                comp.user.id.get(),
+                comp.channel_id.get(),
+                &binding.workspace_alias,
+            ) {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content(message)
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            }
+            let Some(command) = self
+                .project_command_for(&binding.workspace_alias, &draft.command_id)
+                .cloned()
+            else {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content("⚠️ This repository command was removed.")
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            };
+            let Some(modal) =
+                project_command_inputs_modal(&command, draft_token, draft.book_slug.as_deref())
+            else {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content("⚠️ 此指令目前不支援參數表單。")
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            };
+            if let Err(error) = comp
+                .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                .await
+            {
+                tracing::error!(%error, command_id = %command.id, "failed to open repository command inputs modal");
+            }
+            return;
+        }
+
+        if let Some(draft_token) = action.strip_prefix("rundraft:") {
+            let Some(draft) = self.take_project_command_draft(draft_token).await else {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content("⚠️ 這個確認草稿已過期或已被使用，請重新發起。")
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            };
+            if let Err(message) = validate_project_command_draft_access(
+                &draft,
+                comp.user.id.get(),
+                comp.channel_id.get(),
+                &binding.workspace_alias,
+            ) {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content(message)
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            }
+            let Some(command) = self
+                .project_command_for(&binding.workspace_alias, &draft.command_id)
+                .cloned()
+            else {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content("⚠️ This repository command was removed before confirmation.")
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            };
+            if !command.inputs.is_empty()
+                && command.runner != DiscordProjectCommandRunner::Local
+            {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content("⚠️ Only local commands support modal inputs.")
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            }
+            if command.book_select {
+                let Some(book_slug) = draft.book_slug.as_deref() else {
+                    let _ = comp
+                        .create_response(
+                            &ctx.http,
+                            CreateInteractionResponse::Message(
+                                CreateInteractionResponseMessage::new()
+                                    .content("⚠️ 這個指令需要先選擇書籍。")
+                                    .ephemeral(true),
+                            ),
+                        )
+                        .await;
+                    return;
+                };
+                let aliases = self.router.workspace_aliases_map();
+                let workspace = match resolve_workspace(
+                    &format!("@{}", binding.workspace_alias),
+                    &aliases,
+                    &self.router.bot_home_path(),
+                    &self.router.workspace_root_path(),
+                ) {
+                    Ok(path) => path,
+                    Err(message) => {
+                        let _ = comp
+                            .create_response(
+                                &ctx.http,
+                                CreateInteractionResponse::Message(
+                                    CreateInteractionResponseMessage::new()
+                                        .content(format!("⚠️ {message}"))
+                                        .ephemeral(true),
+                                ),
+                            )
+                            .await;
+                        return;
+                    }
+                };
+                if let Err(error) = validate_workspace_book(&workspace, book_slug) {
+                    let _ = comp
+                        .create_response(
+                            &ctx.http,
+                            CreateInteractionResponse::Message(
+                                CreateInteractionResponseMessage::new()
+                                    .content(format!(
+                                        "⚠️ 無效的書籍選擇：{}",
+                                        suppress_mentions(&truncate_for_discord(&error.to_string(), 400))
+                                    ))
+                                    .ephemeral(true),
+                            ),
+                        )
+                        .await;
+                    return;
+                }
+            } else if draft.book_slug.is_some() {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content("⚠️ This repository command does not accept a book selection.")
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            }
+
+            let mut validated_inputs = BTreeMap::new();
+            for spec in &command.inputs {
+                let raw = draft.inputs.get(&spec.id).map(String::as_str).unwrap_or("");
+                match validate_project_command_input(spec, raw) {
+                    Ok(val) => {
+                        validated_inputs.insert(spec.id.clone(), val);
+                    }
+                    Err(error) => {
+                        let _ = comp
+                            .create_response(
+                                &ctx.http,
+                                CreateInteractionResponse::Message(
+                                    CreateInteractionResponseMessage::new()
+                                        .content(format!(
+                                            "⚠️ {}",
+                                            suppress_mentions(&truncate_for_discord(&error.to_string(), 500))
+                                        ))
+                                        .ephemeral(true),
+                                ),
+                            )
+                            .await;
+                        return;
+                    }
+                }
+            }
+            if let Err(error) = resolve_project_command_args_with_inputs(
+                &command,
+                draft.book_slug.as_deref(),
+                &validated_inputs,
+            ) {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content(format!(
+                                    "⚠️ {}",
+                                    suppress_mentions(&truncate_for_discord(&error.to_string(), 500))
+                                ))
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            }
+            self.execute_project_command_interaction_with_inputs(
+                ctx,
+                comp,
+                binding,
+                command,
+                draft.book_slug,
+                validated_inputs,
+            )
+            .await;
             return;
         }
 
@@ -13007,7 +13646,34 @@ impl Handler {
                 || (!book.title.is_empty() && book.title.to_lowercase() == normalized_query)
         });
         let message = if let Some(book) = exact {
-            project_command_confirmation_message(&binding, &command, Some(&book.slug))
+            if let Err(error) = validate_workspace_book(&workspace, &book.slug) {
+                CreateInteractionResponseMessage::new()
+                    .content(format!(
+                        "⚠️ 無效的書籍選擇：{}",
+                        suppress_mentions(&truncate_for_discord(&error.to_string(), 400))
+                    ))
+                    .ephemeral(true)
+            } else if !command.inputs.is_empty() {
+                let draft_token = self
+                    .insert_project_command_draft(PendingProjectCommandDraft {
+                        user_id: modal.user.id.get(),
+                        channel_id: modal.channel_id.get(),
+                        workspace_alias: binding.workspace_alias.clone(),
+                        command_id: command.id.clone(),
+                        book_slug: Some(book.slug.clone()),
+                        inputs: BTreeMap::new(),
+                        created_at: tokio::time::Instant::now(),
+                    })
+                    .await;
+                project_command_book_search_exact_inputs_message(
+                    &binding,
+                    &command,
+                    book,
+                    &draft_token,
+                )
+            } else {
+                project_command_confirmation_message(&binding, &command, Some(&book.slug))
+            }
         } else {
             project_command_book_search_results_message(&binding, &command, &matches, query)
         };
@@ -13016,6 +13682,229 @@ impl Handler {
             .await
         {
             tracing::error!(%error, command_id = %command.id, "failed to show repository book search results");
+        }
+    }
+
+    async fn handle_project_command_inputs_modal(
+        &self,
+        ctx: &Context,
+        modal: &serenity::model::application::ModalInteraction,
+    ) {
+        if modal.user.bot
+            || is_denied_user(
+                false,
+                self.allow_all_users,
+                &self.allowed_users,
+                modal.user.id.get(),
+            )
+        {
+            let _ = modal
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content("🚫 你沒有執行 repository commands 的權限。")
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
+            return;
+        }
+        let draft_token = modal
+            .data
+            .custom_id
+            .strip_prefix(PROJECT_COMMAND_INPUTS_MODAL_PREFIX)
+            .unwrap_or("");
+        let binding = match self
+            .project_binding_for_channel(ctx, modal.channel_id)
+            .await
+        {
+            Ok((binding, _)) => binding,
+            Err(message) => {
+                let _ = modal
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content(format!("⚠️ {message}"))
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            }
+        };
+        let Some(draft) = self.get_project_command_draft(draft_token).await else {
+            let _ = modal
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content("⚠️ 這個指令草稿已過期或不存在，請重新從 Repository commands 發起。")
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
+            return;
+        };
+        if let Err(message) = validate_project_command_draft_access(
+            &draft,
+            modal.user.id.get(),
+            modal.channel_id.get(),
+            &binding.workspace_alias,
+        ) {
+            let _ = modal
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content(message)
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
+            return;
+        }
+        let Some(command) = self
+            .project_command_for(&binding.workspace_alias, &draft.command_id)
+            .cloned()
+        else {
+            let _ = modal
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content("⚠️ This repository command was removed before submission.")
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
+            return;
+        };
+        if command.book_select {
+            let Some(book_slug) = draft.book_slug.as_deref() else {
+                let _ = modal
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content("⚠️ 這個指令需要先選擇書籍。")
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            };
+            let aliases = self.router.workspace_aliases_map();
+            let workspace = match resolve_workspace(
+                &format!("@{}", binding.workspace_alias),
+                &aliases,
+                &self.router.bot_home_path(),
+                &self.router.workspace_root_path(),
+            ) {
+                Ok(path) => path,
+                Err(message) => {
+                    let _ = modal
+                        .create_response(
+                            &ctx.http,
+                            CreateInteractionResponse::Message(
+                                CreateInteractionResponseMessage::new()
+                                    .content(format!("⚠️ {message}"))
+                                    .ephemeral(true),
+                            ),
+                        )
+                        .await;
+                    return;
+                }
+            };
+            if let Err(error) = validate_workspace_book(&workspace, book_slug) {
+                let _ = modal
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content(format!(
+                                    "⚠️ 無效的書籍選擇：{}",
+                                    suppress_mentions(&truncate_for_discord(&error.to_string(), 400))
+                                ))
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            }
+        }
+
+        let mut validated_inputs = BTreeMap::new();
+        for spec in &command.inputs {
+            let raw = modal_input_value(modal, &spec.id).unwrap_or("");
+            match validate_project_command_input(spec, raw) {
+                Ok(val) => {
+                    validated_inputs.insert(spec.id.clone(), val);
+                }
+                Err(error) => {
+                    let _ = modal
+                        .create_response(
+                            &ctx.http,
+                            CreateInteractionResponse::Message(
+                                CreateInteractionResponseMessage::new()
+                                    .content(format!(
+                                        "⚠️ 參數驗證失敗：{}",
+                                        suppress_mentions(&truncate_for_discord(&error.to_string(), 500))
+                                    ))
+                                    .ephemeral(true),
+                            ),
+                        )
+                        .await;
+                    return;
+                }
+            }
+        }
+        if let Err(error) = resolve_project_command_args_with_inputs(
+            &command,
+            draft.book_slug.as_deref(),
+            &validated_inputs,
+        ) {
+            let _ = modal
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content(format!(
+                                "⚠️ {}",
+                                suppress_mentions(&truncate_for_discord(&error.to_string(), 500))
+                            ))
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
+            return;
+        }
+
+        let _ = self.take_project_command_draft(draft_token).await;
+        let confirm_token = self
+            .insert_project_command_draft(PendingProjectCommandDraft {
+                user_id: draft.user_id,
+                channel_id: draft.channel_id,
+                workspace_alias: draft.workspace_alias,
+                command_id: draft.command_id,
+                book_slug: draft.book_slug.clone(),
+                inputs: validated_inputs.clone(),
+                created_at: tokio::time::Instant::now(),
+            })
+            .await;
+        let message = project_command_draft_confirmation_message(
+            &binding,
+            &command,
+            draft.book_slug.as_deref(),
+            &validated_inputs,
+            &confirm_token,
+        );
+        if let Err(error) = modal
+            .create_response(&ctx.http, CreateInteractionResponse::Message(message))
+            .await
+        {
+            tracing::error!(%error, command_id = %command.id, "failed to show draft confirmation card");
         }
     }
 
@@ -15614,6 +16503,23 @@ fn truncate_to_utf16_budget(body: &str, prefix: &str, suffix: &str, limit: usize
     truncated
 }
 
+fn is_audiobook_activity_component(custom_id: &str) -> bool {
+    custom_id.starts_with("oab_audiobook_activity:")
+        || custom_id == "oab_audiobook_activity_select"
+        || custom_id.starts_with("oab_audiobook_activity_select:")
+}
+
+fn extract_audiobook_activity_token<'a>(
+    custom_id: &'a str,
+    kind: &'a ComponentInteractionDataKind,
+) -> &'a str {
+    custom_id
+        .strip_prefix("oab_audiobook_activity:")
+        .or_else(|| first_string_select(kind))
+        .unwrap_or("")
+        .trim()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15898,6 +16804,7 @@ mod tests {
             requires_confirmation: true,
             env_passthrough: Vec::new(),
             book_select: false,
+            inputs: Vec::new(),
         }
     }
 
@@ -17791,6 +18698,80 @@ mod tests {
     }
 
     #[test]
+    fn project_command_inputs_modal_and_draft_confirmation_render_and_enforce_ownership() {
+        let mut story = ui_project_command("build_story_audiobook");
+        story.label = "Build story audiobook".into();
+        story.program = "make".into();
+        story.book_select = true;
+        story.args = vec![
+            "audiobook".into(),
+            "BOOK={{book}}".into(),
+            "CHAPTERS={{chapters}}".into(),
+            "LONGFORM={{longform}}".into(),
+        ];
+        story.inputs = vec![
+            crate::config::DiscordProjectCommandInputConfig {
+                id: "chapters".into(),
+                label: "章節範圍".into(),
+                kind: crate::config::DiscordProjectCommandInputKind::NumericRange,
+                required: false,
+                placeholder: Some("119-123".into()),
+                default: None,
+                max_len: Some(32),
+            },
+            crate::config::DiscordProjectCommandInputConfig {
+                id: "longform".into(),
+                label: "長篇分段".into(),
+                kind: crate::config::DiscordProjectCommandInputKind::BooleanFlag,
+                required: false,
+                placeholder: None,
+                default: Some("0".into()),
+                max_len: None,
+            },
+        ];
+
+        let modal = project_command_inputs_modal(&story, "abc123token", Some("mahouka-highschool"))
+            .expect("modal should build");
+        let modal_json = serde_json::to_string(&modal).unwrap();
+        assert!(modal_json.contains("oab_cmd_in:abc123token"));
+        assert!(modal_json.contains("chapters"));
+        assert!(modal_json.contains("longform"));
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("chapters".into(), "119-123".into());
+        inputs.insert("longform".into(), "".into());
+        let confirm = serde_json::to_string(&project_command_draft_confirmation_message(
+            &ui_binding(),
+            &story,
+            Some("mahouka-highschool"),
+            &inputs,
+            "confirmtoken123",
+        ))
+        .unwrap();
+        assert!(confirm.contains("oab_project_command:rundraft:confirmtoken123"));
+        assert!(confirm.contains("oab_project_command:cancel"));
+        assert!(confirm.contains("Parameters"));
+        assert!(confirm.contains("CHAPTERS=119-123"));
+        assert!(confirm.contains("LONGFORM="));
+        assert!(confirm.contains("mahouka-highschool"));
+        assert!(confirm.contains("`(empty)`"));
+
+        let draft = PendingProjectCommandDraft {
+            user_id: 111,
+            channel_id: 222,
+            workspace_alias: "api".into(),
+            command_id: "build_story_audiobook".into(),
+            book_slug: Some("mahouka-highschool".into()),
+            inputs,
+            created_at: tokio::time::Instant::now(),
+        };
+        assert!(validate_project_command_draft_access(&draft, 111, 222, "api").is_ok());
+        assert!(validate_project_command_draft_access(&draft, 999, 222, "api").is_err());
+        assert!(validate_project_command_draft_access(&draft, 111, 333, "api").is_err());
+        assert!(validate_project_command_draft_access(&draft, 111, 222, "other").is_err());
+    }
+
+    #[test]
     fn repository_command_queue_card_exposes_state_specific_controls() {
         let command = ui_project_command("git-status");
         let commands = vec![&command];
@@ -17802,6 +18783,7 @@ mod tests {
             requested_by: 3,
             command_id: "git-status".into(),
             book_slug: None,
+            inputs: BTreeMap::new(),
             state: RepositoryCommandState::Pending,
             created_at: now,
             started_at: None,
@@ -19342,5 +20324,42 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn audiobook_activity_component_matches_button_and_select() {
+        assert!(is_audiobook_activity_component(
+            "oab_audiobook_activity:2737e288240f.d34a4f844fe1cdf8d413b235"
+        ));
+        assert!(is_audiobook_activity_component(
+            "oab_audiobook_activity_select"
+        ));
+        assert!(is_audiobook_activity_component(
+            "oab_audiobook_activity_select:mahouka-highschool"
+        ));
+        assert!(!is_audiobook_activity_component("oab_project:refresh"));
+    }
+
+    #[test]
+    fn audiobook_activity_token_extracts_from_button_or_string_select() {
+        let button_token = extract_audiobook_activity_token(
+            "oab_audiobook_activity:2737e288240f.d34a4f844fe1cdf8d413b235",
+            &ComponentInteractionDataKind::Button,
+        );
+        assert_eq!(button_token, "2737e288240f.d34a4f844fe1cdf8d413b235");
+
+        let select_kind = ComponentInteractionDataKind::StringSelect {
+            values: vec!["  abc123def456.0123456789abcdef01234567  ".into()],
+        };
+        let select_token = extract_audiobook_activity_token(
+            "oab_audiobook_activity_select:mahouka-highschool",
+            &select_kind,
+        );
+        assert_eq!(select_token, "abc123def456.0123456789abcdef01234567");
+
+        let empty_kind = ComponentInteractionDataKind::StringSelect { values: vec![] };
+        let empty_select =
+            extract_audiobook_activity_token("oab_audiobook_activity_select", &empty_kind);
+        assert_eq!(empty_select, "");
     }
 }

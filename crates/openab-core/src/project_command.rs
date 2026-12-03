@@ -1,10 +1,12 @@
 //! Safe execution of administrator-configured repository commands.
 
 use crate::config::{
-    DiscordProjectCommandConfig, PROJECT_COMMAND_BOOK_PLACEHOLDER,
+    DiscordProjectCommandConfig, DiscordProjectCommandInputConfig,
+    DiscordProjectCommandInputKind, PROJECT_COMMAND_BOOK_PLACEHOLDER,
     PROJECT_COMMAND_BOOK_SLUG_MAX_LEN,
 };
 use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -134,59 +136,183 @@ pub fn validate_workspace_book(workspace: &Path, slug: &str) -> Result<PathBuf> 
     Ok(canonical_book)
 }
 
+/// Validate and normalize one Discord modal parameter according to its configured kind.
+pub fn validate_project_command_input(
+    spec: &DiscordProjectCommandInputConfig,
+    raw: &str,
+) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_control) {
+        bail!("參數「{}」不可包含換行或控制字元", spec.label);
+    }
+    if trimmed.is_empty() {
+        if spec.required {
+            bail!("參數「{}」為必填欄位", spec.label);
+        }
+        return Ok(String::new());
+    }
+    let max_len = spec.max_len.unwrap_or(100).min(200);
+    if trimmed.chars().count() > max_len {
+        bail!("參數「{}」長度不可超過 {} 字元", spec.label, max_len);
+    }
+    match spec.kind {
+        DiscordProjectCommandInputKind::NumericRange => {
+            if let Some((start_str, end_str)) = trimmed.split_once('-') {
+                if start_str.is_empty()
+                    || end_str.is_empty()
+                    || !start_str.bytes().all(|b| b.is_ascii_digit())
+                    || !end_str.bytes().all(|b| b.is_ascii_digit())
+                {
+                    bail!(
+                        "參數「{}」格式錯誤，請輸入正整數 N 或範圍 N-M（例如 119-123）",
+                        spec.label
+                    );
+                }
+                let start: u32 = start_str.parse().map_err(|_| {
+                    anyhow::anyhow!("參數「{}」數字超出範圍（1..=99999）", spec.label)
+                })?;
+                let end: u32 = end_str.parse().map_err(|_| {
+                    anyhow::anyhow!("參數「{}」數字超出範圍（1..=99999）", spec.label)
+                })?;
+                if !(1..=99_999).contains(&start) || !(1..=99_999).contains(&end) || start > end {
+                    bail!(
+                        "參數「{}」範圍無效，需為 1..=99999 且起始值不可大於結束值",
+                        spec.label
+                    );
+                }
+                Ok(format!("{start}-{end}"))
+            } else {
+                if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    bail!(
+                        "參數「{}」格式錯誤，請輸入正整數 N 或範圍 N-M（例如 119-123）",
+                        spec.label
+                    );
+                }
+                let value: u32 = trimmed.parse().map_err(|_| {
+                    anyhow::anyhow!("參數「{}」數字超出範圍（1..=99999）", spec.label)
+                })?;
+                if !(1..=99_999).contains(&value) {
+                    bail!("參數「{}」數值需介於 1 到 99999", spec.label);
+                }
+                Ok(value.to_string())
+            }
+        }
+        DiscordProjectCommandInputKind::PositiveInt => {
+            if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("參數「{}」必須為正整數（1..=99999）", spec.label);
+            }
+            let value: u32 = trimmed.parse().map_err(|_| {
+                anyhow::anyhow!("參數「{}」數字超出範圍（1..=99999）", spec.label)
+            })?;
+            if !(1..=99_999).contains(&value) {
+                bail!("參數「{}」數值需介於 1 到 99999", spec.label);
+            }
+            Ok(value.to_string())
+        }
+        DiscordProjectCommandInputKind::BooleanFlag => {
+            match trimmed.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Ok("1".to_string()),
+                "0" | "false" | "no" | "off" => Ok(String::new()),
+                _ => bail!(
+                    "參數「{}」布林值無效，請輸入 1/true/yes/on 或 0/false/no/off（或留空）",
+                    spec.label
+                ),
+            }
+        }
+        DiscordProjectCommandInputKind::SafeText => Ok(trimmed.to_string()),
+    }
+}
+
+/// Replace `{{book}}` (when `book_select` is enabled) and validated modal
+/// `{{<input.id>}}` placeholders in a single pass without re-scanning values.
+pub fn resolve_project_command_args_with_inputs(
+    command: &DiscordProjectCommandConfig,
+    book_slug: Option<&str>,
+    inputs: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let selected_book = if command.book_select {
+        let slug = book_slug.context("book_select command requires a selected book")?;
+        if !is_valid_book_slug(slug) {
+            bail!("invalid book slug");
+        }
+        Some(slug)
+    } else {
+        if book_slug.is_some() {
+            bail!("command does not accept a book selection");
+        }
+        None
+    };
+
+    for key in inputs.keys() {
+        if !command.inputs.iter().any(|spec| spec.id == *key) {
+            bail!("unknown parameter `{key}` for command `{}`", command.id);
+        }
+    }
+
+    let mut validated_inputs = BTreeMap::new();
+    for spec in &command.inputs {
+        let raw = inputs.get(&spec.id).map(String::as_str).unwrap_or("");
+        let normalized = validate_project_command_input(spec, raw)?;
+        validated_inputs.insert(spec.id.as_str(), normalized);
+    }
+
+    let mut replaced_book = false;
+    let mut resolved = Vec::with_capacity(command.args.len());
+    for arg in &command.args {
+        let mut out = String::with_capacity(arg.len());
+        let mut rest = arg.as_str();
+        while let Some(open_idx) = rest.find("{{") {
+            out.push_str(&rest[..open_idx]);
+            let after_open = &rest[open_idx + 2..];
+            let Some(close_idx) = after_open.find("}}") else {
+                bail!("command args contain an unclosed placeholder");
+            };
+            let name = &after_open[..close_idx];
+            if name == "book" {
+                let Some(slug) = selected_book else {
+                    bail!("command args still contain an unresolved book placeholder");
+                };
+                out.push_str(slug);
+                replaced_book = true;
+            } else if let Some(value) = validated_inputs.get(name) {
+                out.push_str(value);
+            } else {
+                bail!("command args contain unresolved placeholder `{{{{{name}}}}}`");
+            }
+            rest = &after_open[close_idx + 2..];
+        }
+        out.push_str(rest);
+        resolved.push(out);
+    }
+
+    if command.book_select && !replaced_book {
+        bail!(
+            "book_select command is missing the {PROJECT_COMMAND_BOOK_PLACEHOLDER} placeholder"
+        );
+    }
+
+    Ok(resolved)
+}
+
 /// Replace the single `{{book}}` placeholder when `book_select` is enabled.
 pub fn resolve_project_command_args(
     command: &DiscordProjectCommandConfig,
     book_slug: Option<&str>,
 ) -> Result<Vec<String>> {
-    if command.book_select {
-        let slug = book_slug.context("book_select command requires a selected book")?;
-        if !is_valid_book_slug(slug) {
-            bail!("invalid book slug");
-        }
-        let mut replaced = false;
-        let args = command
-            .args
-            .iter()
-            .map(|arg| {
-                if arg.contains(PROJECT_COMMAND_BOOK_PLACEHOLDER) {
-                    replaced = true;
-                    arg.replace(PROJECT_COMMAND_BOOK_PLACEHOLDER, slug)
-                } else {
-                    arg.clone()
-                }
-            })
-            .collect();
-        if !replaced {
-            bail!(
-                "book_select command is missing the {PROJECT_COMMAND_BOOK_PLACEHOLDER} placeholder"
-            );
-        }
-        return Ok(args);
-    }
-    if book_slug.is_some() {
-        bail!("command does not accept a book selection");
-    }
-    if command
-        .args
-        .iter()
-        .any(|arg| arg.contains(PROJECT_COMMAND_BOOK_PLACEHOLDER))
-    {
-        bail!("command args still contain an unresolved book placeholder");
-    }
-    Ok(command.args.clone())
+    resolve_project_command_args_with_inputs(command, book_slug, &BTreeMap::new())
 }
 
-/// Display string for confirmation cards after optional book substitution.
-pub fn project_command_argv_display(
+/// Display string for confirmation cards after optional book and input substitution.
+pub fn project_command_argv_display_with_inputs(
     command: &DiscordProjectCommandConfig,
     book_slug: Option<&str>,
+    inputs: &BTreeMap<String, String>,
 ) -> Result<String> {
-    let args = resolve_project_command_args(command, book_slug)?;
+    let args = resolve_project_command_args_with_inputs(command, book_slug, inputs)?;
     Ok(std::iter::once(command.program.as_str())
         .chain(args.iter().map(String::as_str))
         .map(|value| {
-            if value.chars().any(char::is_whitespace) {
+            if value.is_empty() || value.chars().any(char::is_whitespace) {
                 format!("{value:?}")
             } else {
                 value.to_string()
@@ -194,6 +320,14 @@ pub fn project_command_argv_display(
         })
         .collect::<Vec<_>>()
         .join(" "))
+}
+
+/// Display string for confirmation cards after optional book substitution.
+pub fn project_command_argv_display(
+    command: &DiscordProjectCommandConfig,
+    book_slug: Option<&str>,
+) -> Result<String> {
+    project_command_argv_display_with_inputs(command, book_slug, &BTreeMap::new())
 }
 
 /// Execute one pre-validated command directly inside a repository workspace.
@@ -204,6 +338,17 @@ pub async fn run_project_command(
     command: &DiscordProjectCommandConfig,
     workspace: &Path,
     book_slug: Option<&str>,
+) -> Result<ProjectCommandOutput> {
+    run_project_command_with_inputs(command, workspace, book_slug, &BTreeMap::new()).await
+}
+
+/// Execute one pre-validated command with validated modal inputs directly
+/// inside a repository workspace.
+pub async fn run_project_command_with_inputs(
+    command: &DiscordProjectCommandConfig,
+    workspace: &Path,
+    book_slug: Option<&str>,
+    inputs: &BTreeMap<String, String>,
 ) -> Result<ProjectCommandOutput> {
     let workspace = workspace
         .canonicalize()
@@ -217,7 +362,7 @@ pub async fn run_project_command(
         validate_workspace_book(&workspace, slug)?;
     }
 
-    let args = resolve_project_command_args(command, book_slug)?;
+    let args = resolve_project_command_args_with_inputs(command, book_slug, inputs)?;
 
     let mut process = tokio::process::Command::new(&command.program);
     process
@@ -334,6 +479,7 @@ mod tests {
             requires_confirmation: false,
             env_passthrough: Vec::new(),
             book_select: false,
+            inputs: Vec::new(),
         }
     }
 
@@ -494,5 +640,139 @@ mod tests {
             .unwrap();
         assert_eq!(output.exit_code, Some(0));
         assert_eq!(output.stdout, "heshi-mentu");
+    }
+
+    fn input_spec(
+        id: &str,
+        kind: DiscordProjectCommandInputKind,
+        required: bool,
+    ) -> DiscordProjectCommandInputConfig {
+        DiscordProjectCommandInputConfig {
+            id: id.into(),
+            label: id.into(),
+            kind,
+            required,
+            placeholder: None,
+            default: None,
+            max_len: None,
+        }
+    }
+
+    #[test]
+    fn validates_all_project_command_input_kinds() {
+        let range = input_spec("chapters", DiscordProjectCommandInputKind::NumericRange, false);
+        assert_eq!(validate_project_command_input(&range, " 119-123 ").unwrap(), "119-123");
+        assert_eq!(validate_project_command_input(&range, "42").unwrap(), "42");
+        assert_eq!(validate_project_command_input(&range, "  ").unwrap(), "");
+        assert!(validate_project_command_input(&range, "123-119").is_err());
+        assert!(validate_project_command_input(&range, "0-10").is_err());
+        assert!(validate_project_command_input(&range, "119;rm -rf /").is_err());
+
+        let pos = input_spec("volume", DiscordProjectCommandInputKind::PositiveInt, true);
+        assert_eq!(validate_project_command_input(&pos, "14").unwrap(), "14");
+        assert!(validate_project_command_input(&pos, "").is_err());
+        assert!(validate_project_command_input(&pos, "0").is_err());
+        assert!(validate_project_command_input(&pos, "14-15").is_err());
+
+        let flag = input_spec("longform", DiscordProjectCommandInputKind::BooleanFlag, false);
+        for truthy in ["1", "true", "TRUE", "Yes", "on"] {
+            assert_eq!(validate_project_command_input(&flag, truthy).unwrap(), "1");
+        }
+        for falsy in ["0", "false", "FALSE", "no", "off", ""] {
+            assert_eq!(validate_project_command_input(&flag, falsy).unwrap(), "");
+        }
+        assert!(validate_project_command_input(&flag, "maybe").is_err());
+
+        let safe = input_spec("note", DiscordProjectCommandInputKind::SafeText, false);
+        assert_eq!(
+            validate_project_command_input(&safe, " 古都篇（上） ").unwrap(),
+            "古都篇（上）"
+        );
+        assert!(validate_project_command_input(&safe, "line1
+line2").is_err());
+        assert!(validate_project_command_input(&safe, "bad text").is_err());
+        let mut capped = safe.clone();
+        capped.max_len = Some(5);
+        assert!(validate_project_command_input(&capped, "123456").is_err());
+    }
+
+    #[test]
+    fn resolves_args_with_inputs_in_single_pass_and_handles_empty_values() {
+        let mut configured = command(
+            "make",
+            &[
+                "audiobook",
+                "BOOK={{book}}",
+                "CHAPTERS={{chapters}}",
+                "VOLUME={{volume}}",
+                "LONGFORM={{longform}}",
+            ],
+        );
+        configured.book_select = true;
+        configured.requires_confirmation = true;
+        configured.inputs = vec![
+            input_spec("chapters", DiscordProjectCommandInputKind::NumericRange, false),
+            input_spec("volume", DiscordProjectCommandInputKind::PositiveInt, false),
+            input_spec("longform", DiscordProjectCommandInputKind::BooleanFlag, false),
+        ];
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("chapters".into(), "119-123".into());
+        inputs.insert("longform".into(), "true".into());
+        let resolved =
+            resolve_project_command_args_with_inputs(&configured, Some("mahouka-highschool"), &inputs)
+                .unwrap();
+        assert_eq!(
+            resolved,
+            [
+                "audiobook",
+                "BOOK=mahouka-highschool",
+                "CHAPTERS=119-123",
+                "VOLUME=",
+                "LONGFORM=1",
+            ]
+        );
+
+        let mut note_cmd = command("python3", &["sync.py", "--book", "{{book}}", "--note", "{{note}}"]);
+        note_cmd.book_select = true;
+        note_cmd.requires_confirmation = true;
+        note_cmd.inputs = vec![input_spec("note", DiscordProjectCommandInputKind::SafeText, false)];
+        let mut tricky = BTreeMap::new();
+        tricky.insert("note".into(), "{{book}} && rm -rf /".into());
+        let resolved_note =
+            resolve_project_command_args_with_inputs(&note_cmd, Some("mahouka-highschool"), &tricky)
+                .unwrap();
+        assert_eq!(
+            resolved_note,
+            ["sync.py", "--book", "mahouka-highschool", "--note", "{{book}} && rm -rf /"]
+        );
+        let empty_note =
+            resolve_project_command_args_with_inputs(&note_cmd, Some("mahouka-highschool"), &BTreeMap::new())
+                .unwrap();
+        assert_eq!(empty_note, ["sync.py", "--book", "mahouka-highschool", "--note", ""]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runs_command_with_validated_inputs_without_shell() {
+        let workspace = repository_workspace();
+        fs::create_dir_all(workspace.path().join("books/mahouka-highschool")).unwrap();
+        let mut configured = command("printf", &["%s|%s", "{{book}}", "{{note}}"]);
+        configured.book_select = true;
+        configured.requires_confirmation = true;
+        configured.inputs = vec![input_spec("note", DiscordProjectCommandInputKind::SafeText, false)];
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("note".into(), "古都篇; $(whoami)".into());
+        let output = run_project_command_with_inputs(
+            &configured,
+            workspace.path(),
+            Some("mahouka-highschool"),
+            &inputs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(output.stdout, "mahouka-highschool|古都篇; $(whoami)");
     }
 }
