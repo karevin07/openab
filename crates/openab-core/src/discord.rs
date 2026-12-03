@@ -64,8 +64,8 @@ use serenity::builder::{
 };
 use serenity::http::{Http, LightMethod, Request, Route};
 use serenity::model::application::{
-    ActionRowComponent, ButtonStyle, Command, CommandOptionType, ComponentInteractionDataKind,
-    InputTextStyle, Interaction,
+    ActionRowComponent, ButtonStyle, Command, CommandOptionType, CommandType,
+    ComponentInteractionDataKind, InputTextStyle, Interaction,
 };
 use serenity::model::channel::{
     AutoArchiveDuration, Channel, ChannelType, Message, MessageType, PermissionOverwrite,
@@ -2529,6 +2529,30 @@ fn knowledge_session_slash_command() -> CreateCommand {
             "close",
             "關閉目前 session 並清除排隊訊息",
         ))
+}
+
+/// Rebuild the app's existing Primary Entry Point command(s) so a bulk overwrite
+/// keeps them. Discord creates one when Activities are enabled on the app and
+/// rejects any bulk update that omits it ("You cannot remove this app's Entry
+/// Point command"), which would leave every other global command stale.
+fn preserved_entry_point_commands(existing: &[Command]) -> Vec<CreateCommand> {
+    existing
+        .iter()
+        .filter(|command| command.kind == CommandType::PrimaryEntryPoint)
+        .map(|command| {
+            let mut builder = CreateCommand::new(command.name.clone())
+                .kind(CommandType::PrimaryEntryPoint)
+                .description(command.description.clone())
+                .integration_types(command.integration_types.clone());
+            if let Some(contexts) = &command.contexts {
+                builder = builder.contexts(contexts.clone());
+            }
+            if let Some(handler) = command.handler {
+                builder = builder.handler(handler);
+            }
+            builder
+        })
+        .collect()
 }
 
 fn development_slash_commands() -> Vec<CreateCommand> {
@@ -7593,8 +7617,15 @@ impl EventHandler for Handler {
         info!(user = %ready.user.name, "discord bot connected");
 
         let commands = development_slash_commands();
-        let commands =
+        let mut commands =
             apply_knowledge_command_profile(commands, agent_presentation().knowledge_ui_enabled);
+        match Command::get_global_commands(&ctx.http).await {
+            Ok(existing) => commands.extend(preserved_entry_point_commands(&existing)),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "failed to read global commands; an Entry Point command may block registration"
+            ),
+        }
 
         // Register global commands only. Registering the same commands per-guild
         // makes Discord show duplicate slash commands in guild command pickers.
@@ -16523,6 +16554,32 @@ fn extract_audiobook_activity_token<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_point_command_survives_bulk_overwrite() {
+        let existing: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "1", "application_id": "2", "version": "3", "type": 4,
+                "name": "launch", "description": "", "default_member_permissions": null,
+                "dm_permission": true, "nsfw": false, "integration_types": [0, 1],
+                "contexts": [0, 1, 2], "handler": 2
+            },
+            {
+                "id": "4", "application_id": "2", "version": "5", "type": 1,
+                "name": "help", "description": "Help", "default_member_permissions": null,
+                "dm_permission": true, "nsfw": false, "integration_types": [0]
+            }
+        ]))
+        .unwrap();
+        let kept = preserved_entry_point_commands(&existing);
+        assert_eq!(kept.len(), 1);
+        let json = serde_json::to_value(&kept[0]).unwrap();
+        assert_eq!(json["type"], 4);
+        assert_eq!(json["name"], "launch");
+        assert_eq!(json["handler"], 2);
+        assert_eq!(json["integration_types"], serde_json::json!([0, 1]));
+        assert_eq!(json["contexts"], serde_json::json!([0, 1, 2]));
+    }
     use crate::bot_turns::{TurnResult, BOT_TURN_LIMIT_WARNING_PREFIX, HARD_BOT_TURN_LIMIT};
     use crate::discord_admin::{AdminInventory, CleanupCandidates};
     use crate::discord_admin_ui::{
