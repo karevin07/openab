@@ -682,6 +682,11 @@ pub struct AdapterRouter {
     reactions_config: ReactionsConfig,
     table_mode: TableMode,
     prompt_hard_timeout: std::time::Duration,
+    /// Abort a turn that has produced no output for this long while no tool is
+    /// running (a model call that keeps retrying a quota or auth failure never
+    /// errors, so it would otherwise hold its pool slot until the hard
+    /// ceiling). `None` disables the check.
+    prompt_stall_timeout: Option<std::time::Duration>,
     /// Polling cadence for the recv-loop liveness check (#732).
     liveness_check_interval: std::time::Duration,
     /// Workspace aliases from `[workspace.aliases]` config.
@@ -701,6 +706,17 @@ pub struct AdapterRouter {
     /// Structured failure recorder. `None` leaves every error path behaving
     /// exactly as before.
     incidents: Option<Arc<crate::incident::IncidentSink>>,
+}
+
+/// User-facing text for a turn aborted by the stall check. Names the likely
+/// cause (the model provider) and the next step, since the agent itself never
+/// reports an error in this state.
+fn stall_message(stall: std::time::Duration) -> String {
+    format!(
+        "**Model not responding**\nNo output for {}s, so this turn was stopped and the session released. \
+         The model provider may be out of quota or signed out; try again later.",
+        stall.as_secs()
+    )
 }
 
 fn workspace_binding_channel_id(channel: &ChannelRef) -> &str {
@@ -730,6 +746,7 @@ impl AdapterRouter {
             reactions_config,
             table_mode,
             prompt_hard_timeout: std::time::Duration::from_secs(prompt_hard_timeout_secs),
+            prompt_stall_timeout: None,
             liveness_check_interval: std::time::Duration::from_secs(liveness_check_secs),
             workspace_aliases: workspace.aliases,
             workspace_channels: std::sync::RwLock::new(workspace.channels),
@@ -744,6 +761,12 @@ impl AdapterRouter {
     /// Keeps `new()`'s signature stable across its many call sites.
     pub fn with_trust(mut self, trust: crate::trust::PlatformTrustConfigs) -> Self {
         self.trust = trust;
+        self
+    }
+
+    /// Abort turns that go silent for `secs` while no tool is running; 0 disables.
+    pub fn with_stall_timeout(mut self, secs: u64) -> Self {
+        self.prompt_stall_timeout = (secs > 0).then(|| std::time::Duration::from_secs(secs));
         self
     }
 
@@ -1042,6 +1065,7 @@ impl AdapterRouter {
         // append-only answer text and surfaces tools separately (review F2 / roadmap).
         let platform_is_acp = thread_channel.platform == "acp";
         let prompt_hard_timeout = self.prompt_hard_timeout;
+        let prompt_stall_timeout = self.prompt_stall_timeout;
         let liveness_check_interval = self.liveness_check_interval;
         let incident_sink = self.incidents.clone();
         let session_working_dir = self.pool.session_snapshot(thread_key).await.working_dir;
@@ -1181,6 +1205,7 @@ impl AdapterRouter {
                     let mut error_detail = String::new();
                     let mut turn_result = TurnResult::default();
                     let prompt_start = tokio::time::Instant::now();
+                    let mut last_activity = prompt_start;
                     loop {
                         let notification = tokio::select! {
                             msg = rx.recv() => match msg {
@@ -1228,9 +1253,22 @@ impl AdapterRouter {
                                     conn.abandon_request(request_id).await;
                                     break;
                                 }
+                                if let Some(stall) = prompt_stall_timeout {
+                                    let tool_running = tool_lines
+                                        .iter()
+                                        .any(|t| matches!(t.state, ToolState::Running));
+                                    if !tool_running && last_activity.elapsed() > stall {
+                                        response_error = Some(stall_message(stall));
+                                        error_kind =
+                                            Some(crate::incident::IncidentKind::PromptTimeout);
+                                        conn.abandon_request(request_id).await;
+                                        break;
+                                    }
+                                }
                                 continue;
                             }
                         };
+                        last_activity = tokio::time::Instant::now();
                         if let Some(notification_id) = notification.id {
                             if notification_id != request_id {
                                 // Stale response from a previously-abandoned prompt.
@@ -2154,6 +2192,14 @@ fn propagate_mentions_to_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stall_message_names_cause_and_duration() {
+        let msg = stall_message(std::time::Duration::from_secs(240));
+        assert!(msg.contains("240s"));
+        assert!(msg.contains("quota"));
+        assert!(msg.contains("released"));
+    }
 
     #[test]
     fn discord_thread_workspace_binding_uses_parent_channel() {

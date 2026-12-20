@@ -979,6 +979,7 @@ async fn main() -> anyhow::Result<()> {
             },
         )
         .with_trust(gateway_trust)
+        .with_stall_timeout(cfg.pool.prompt_stall_timeout_secs)
         .with_incidents(incident_sink.clone()),
     );
 

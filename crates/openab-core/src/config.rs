@@ -2469,6 +2469,12 @@ pub struct PoolConfig {
     /// more wakeups while the agent is streaming normally.
     #[serde(default = "default_liveness_check_secs")]
     pub liveness_check_secs: u64,
+    /// Abort a turn that emits nothing for this many seconds while no tool is
+    /// running, tell the thread why, and cancel the agent so its pool slot is
+    /// reusable. Catches a model call stuck retrying a quota/auth failure,
+    /// which never produces an error. 0 (default) disables it.
+    #[serde(default)]
+    pub prompt_stall_timeout_secs: u64,
     /// Grace period after `prompt_hard_timeout_secs` before a session stuck
     /// with its connection mutex held is force-evicted from the pool.
     #[serde(default = "default_hung_grace_secs")]
@@ -2775,6 +2781,7 @@ impl Default for PoolConfig {
             session_ttl_hours: default_ttl_hours(),
             prompt_hard_timeout_secs: default_prompt_hard_timeout_secs(),
             liveness_check_secs: default_liveness_check_secs(),
+            prompt_stall_timeout_secs: 0,
             hung_grace_secs: default_hung_grace_secs(),
             default_config_options: HashMap::new(),
             config_catalog_watch_files: Vec::new(),
@@ -3308,6 +3315,14 @@ fn default_ambient_context_flushes() -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pool_stall_timeout_defaults_off_and_parses() {
+        let off: PoolConfig = toml::from_str("max_sessions = 2\n").unwrap();
+        assert_eq!(off.prompt_stall_timeout_secs, 0);
+        let on: PoolConfig = toml::from_str("prompt_stall_timeout_secs = 240\n").unwrap();
+        assert_eq!(on.prompt_stall_timeout_secs, 240);
+    }
+
     use super::*;
 
     #[test]
